@@ -619,18 +619,46 @@ Use them for:
 - IP range to location.
 - Feature flag or account metadata.
 
+Minimal example backed by a ClickHouse table:
+
+```sql
+CREATE TABLE user_plans
+(
+    user_id UInt64,
+    plan String
+)
+ENGINE = MergeTree
+ORDER BY user_id;
+
+INSERT INTO user_plans VALUES
+    (1, 'free'),
+    (2, 'pro');
+
+CREATE DICTIONARY user_plans_dict
+(
+    user_id UInt64,
+    plan String
+)
+PRIMARY KEY user_id
+SOURCE(CLICKHOUSE(TABLE 'user_plans'))
+LAYOUT(HASHED())
+LIFETIME(300);
+```
+
 Example query:
 
 ```sql
 SELECT
     event_type,
-    dictGetString('users_dict', 'plan', user_id) AS plan,
+    dictGetString('user_plans_dict', 'plan', user_id) AS plan,
     count()
 FROM events
 GROUP BY
     event_type,
     plan;
 ```
+
+Think of the dictionary as a fast lookup cache, not the source of truth. The dictionary definition is persistent metadata, but the values are loaded or refreshed from the source according to its layout and `LIFETIME`. Source changes are not reflected synchronously unless you explicitly reload or configure behavior that fits that requirement.
 
 Dictionaries can be backed by files, ClickHouse tables, HTTP endpoints, MySQL, PostgreSQL, Redis, and other sources depending on deployment.
 
