@@ -664,24 +664,153 @@ Dictionaries can be backed by files, ClickHouse tables, HTTP endpoints, MySQL, P
 
 ## 16. Projections and Data-Skipping Indexes
 
-Projections are hidden physical layouts for a table. They can accelerate alternate query patterns without manually querying another table.
+`ORDER BY` is your first and most important performance tool. Projections and data-skipping indexes are secondary tools for specific query patterns that your main sort key does not cover well.
 
-Data-skipping indexes can help skip granules for certain predicates.
+**Projections**
 
-Example:
+Projections are additional physical layouts stored inside the same table. Think of them as hidden, query-optimized copies of some table data. The optimizer can use a projection automatically when it matches the query.
+
+Example base table:
+
+```sql
+CREATE TABLE events
+(
+    event_date Date,
+    event_time DateTime,
+    org_id UInt64,
+    user_id UInt64,
+    session_id String,
+    event_type LowCardinality(String),
+    amount Decimal(12, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (org_id, event_date, event_type, user_id);
+```
+
+Suppose most queries filter by `org_id` and date, but one important workflow looks up all events for a `session_id`. The main `ORDER BY` is not ideal for that. You can add a projection with a different sort order:
+
+```sql
+ALTER TABLE events
+ADD PROJECTION by_session
+(
+    SELECT *
+    ORDER BY (session_id, event_time)
+);
+
+ALTER TABLE events MATERIALIZE PROJECTION by_session;
+```
+
+Then a query like this may use the projection:
+
+```sql
+SELECT *
+FROM events
+WHERE session_id = 's-123'
+ORDER BY event_time;
+```
+
+Projections can also store pre-aggregated layouts:
+
+```sql
+ALTER TABLE events
+ADD PROJECTION daily_event_totals
+(
+    SELECT
+        org_id,
+        event_date,
+        event_type,
+        count() AS events,
+        sum(amount) AS revenue
+    GROUP BY
+        org_id,
+        event_date,
+        event_type
+);
+```
+
+Use projections when:
+
+- You need another physical sort order for the same table.
+- You want the optimizer to accelerate queries without changing query text.
+- You can afford extra storage and extra work during inserts/merges.
+- The alternate access pattern is important enough to maintain.
+
+Materialized views are more explicit and flexible; projections are more transparent. If you need independent retention, different engines, custom backfills, or direct control over the aggregate table, use a materialized view instead.
+
+Check whether a projection is used:
+
+```sql
+EXPLAIN
+SELECT *
+FROM events
+WHERE session_id = 's-123';
+```
+
+**Data-skipping indexes**
+
+Data-skipping indexes store extra metadata that can help ClickHouse skip granules when a predicate is selective. They are not B-tree indexes and do not make ClickHouse behave like an OLTP database.
+
+Example bloom filter for string equality:
 
 ```sql
 ALTER TABLE events
 ADD INDEX idx_session_id session_id TYPE bloom_filter GRANULARITY 4;
+
+ALTER TABLE events MATERIALIZE INDEX idx_session_id;
+```
+
+This can help queries like:
+
+```sql
+SELECT *
+FROM events
+WHERE session_id = 's-123';
+```
+
+Example min-max index for range filters:
+
+```sql
+ALTER TABLE events
+ADD INDEX idx_amount amount TYPE minmax GRANULARITY 4;
+```
+
+This can help if values are clustered enough that ClickHouse can skip ranges:
+
+```sql
+SELECT *
+FROM events
+WHERE amount > 1000;
 ```
 
 Use skipping indexes carefully:
 
-- They help when predicates are selective.
+- They help when predicates are selective and data distribution allows skipping.
 - They do not replace a good `ORDER BY`.
 - Bloom filters can help equality lookups on strings.
 - Min-max indexes help range-prunable values.
+- Token or n-gram bloom filters can help some text search patterns.
+- They add storage and insert/merge overhead.
 - Test with real query patterns and `EXPLAIN`.
+
+Inspect index usage:
+
+```sql
+EXPLAIN indexes = 1
+SELECT *
+FROM events
+WHERE session_id = 's-123';
+```
+
+Decision rule:
+
+```text
+Dominant query path?        Design ORDER BY for it.
+Alternate sort order?       Consider a projection.
+Precomputed rollup table?    Consider a materialized view.
+Selective extra predicate?   Consider a skipping index.
+Point lookup/update system?  Use an OLTP database instead.
+```
 
 ## 17. Distributed ClickHouse
 
