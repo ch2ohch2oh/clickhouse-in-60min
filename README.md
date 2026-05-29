@@ -1,6 +1,17 @@
-# ClickHouse in 10 Minutes
+# ClickHouse in 60 Minutes
 
-This is a practical engineer's crash course to ClickHouse: what it is, when to use it, how to model data, how to query it, and what will bite you in production.
+This is a practical engineer's one-hour course to ClickHouse: what it is, when to use it, how to model data, how to query it, and what will bite you in production.
+
+By the end, you should be able to:
+
+- Decide whether ClickHouse is a good fit for a workload.
+- Design a first `MergeTree` schema with reasonable partition and sort keys.
+- Write common analytical queries and time-series rollups.
+- Use materialized views, dictionaries, projections, and skipping indexes deliberately.
+- Explain the operational tradeoffs around mutations, replication, consistency, and distributed queries.
+- Debug the first layer of slow-query and ingestion problems with system tables.
+
+Use the examples as patterns, not universal defaults. Real production choices should be validated against your query shapes, data volume, retention needs, and operational constraints.
 
 ## 1. The Mental Model
 
@@ -870,12 +881,11 @@ ClickHouse is designed for high-throughput analytics, not strict serializable OL
 
 Know these realities:
 
-- Inserts are atomic per table and block of data.
-- Replication is asynchronous.
-- Background merges are asynchronous.
-- Deduplication is usually block-based or engine-specific, not global unique-key enforcement.
-- `ReplacingMergeTree` gives eventual replacement, not immediate uniqueness.
-- Reads may observe different states across replicas depending on settings and timing.
+- Inserts are atomic per table and inserted block. Large inserts can be split into multiple blocks, so do not treat every `INSERT` statement as a full transaction.
+- Replication, background merges, deduplication, and replacing/collapsing behavior are asynchronous or merge-time processes.
+- `insert_quorum` can require acknowledgement from multiple replicas, and `select_sequential_consistency` can improve cross-replica read-after-write behavior, but they are not strict serializable OLTP transactions.
+- Read-your-own-write is reliable when reading from the same replica or session. Through load-balanced or cross-replica reads, you may need sequential consistency, explicit replica sync, or tolerance for lag.
+- During replica lag, two dashboards can briefly disagree if they read from different replicas.
 
 Design analytics systems to tolerate eventual consistency where possible.
 
@@ -899,7 +909,21 @@ TTL event_date + INTERVAL 180 DAY DELETE;
 
 TTL can also move data to another disk or volume if storage policies are configured.
 
-For large time-based retention, partition drops are often simpler and more predictable.
+TTL is enforced by background merges, so it is not an immediate delete guarantee. Expired rows disappear as parts are merged or TTL merges run. That is usually fine for retention, but it is not the right tool for request-path deletes that must disappear instantly.
+
+Use TTL for:
+
+- Gradually deleting old rows.
+- Moving colder data to cheaper disks or object storage.
+- Rolling up older data if your table design supports it.
+
+For large time-based retention, partition drops are often simpler and more predictable:
+
+```sql
+ALTER TABLE events DROP PARTITION 202511;
+```
+
+Partition drops remove whole partitions quickly. TTL handles row-level retention rules more flexibly, but it depends on background work.
 
 ## 20. Performance Workflow
 
@@ -918,6 +942,8 @@ Look for:
 - How many parts and granules are read.
 - Whether filters are applied early.
 - Whether unnecessary columns are read.
+
+The goal is to understand how much data ClickHouse had to touch. A slow query that reads a tiny number of granules may need CPU or aggregation tuning; a slow query that reads most of the table usually needs a better filter, sort key, projection, or rollup.
 
 **Inspect system tables**
 
@@ -951,6 +977,8 @@ Useful system tables:
 - Avoid exact distinct counts when approximation is acceptable.
 - Reduce tiny parts by batching inserts.
 - Add projections or skipping indexes only after measuring.
+
+Change one thing at a time and remeasure. ClickHouse performance tuning is often about moving less data, not adding more knobs.
 
 ## 21. Operational Checks
 
@@ -996,6 +1024,13 @@ CREATE USER analyst IDENTIFIED WITH sha256_password BY 'use-a-real-secret';
 GRANT SELECT ON analytics.* TO analyst;
 ```
 
+Practical defaults:
+
+- Do not expose ClickHouse directly to the public internet.
+- Give applications service users with only the databases, tables, and commands they need.
+- Put limits on memory, query duration, result size, and concurrent queries for shared environments.
+- Treat multi-tenant isolation as a product requirement, not just a SQL filter convention.
+
 ## 23. Client Interfaces
 
 Common ways to talk to ClickHouse:
@@ -1006,6 +1041,10 @@ Common ways to talk to ClickHouse:
 - JDBC/ODBC.
 - Language clients for Go, Java, Python, Rust, Node.js, and others.
 - BI tools like Grafana, Superset, Tableau, Metabase, and Looker-style systems.
+
+Use the native protocol when you want efficient long-lived application connections and driver features. Use HTTP when operational simplicity, shell access, proxies, or simple ingestion endpoints matter more.
+
+For bulk ingest, prefer formats such as `JSONEachRow`, `CSVWithNames`, `Parquet`, or native client formats over row-by-row parameterized inserts. Match the format to the producer: applications often emit JSON lines, data lakes often use Parquet, and ad hoc imports often start as CSV.
 
 HTTP example:
 
@@ -1177,7 +1216,7 @@ You lose type benefits, compression opportunities, and skipping power.
 
 ClickHouse exposes a lot of operational truth. Use it.
 
-## 27. A Practical 10-Minute Checklist
+## 27. Practical Checklist
 
 If you only remember one page, remember this:
 
