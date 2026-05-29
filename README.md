@@ -824,34 +824,43 @@ Core concepts:
 - **Distributed table**: logical table that routes queries and inserts across shards.
 - **Keeper**: ClickHouse's coordination service, used for replication metadata.
 
-Typical pattern:
+Typical self-managed pattern:
 
 ```sql
 -- Local table exists on every shard/replica.
-CREATE TABLE events_local
+CREATE TABLE events_local ON CLUSTER my_cluster
 (
     event_date Date,
     event_time DateTime,
     user_id UInt64,
     event_type LowCardinality(String)
 )
-ENGINE = ReplicatedMergeTree
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/tables/{shard}/{database}/{table}',
+    '{replica}'
+)
 PARTITION BY toYYYYMM(event_date)
 ORDER BY (event_date, event_type, user_id);
 
 -- Distributed table queries all shards.
-CREATE TABLE events
+CREATE TABLE events ON CLUSTER my_cluster
 AS events_local
-ENGINE = Distributed(my_cluster, default, events_local, user_id);
+-- Last argument is the sharding key used to route inserts.
+ENGINE = Distributed(my_cluster, default, events_local, intHash64(user_id));
 ```
+
+`ON CLUSTER` runs the DDL across the configured cluster. The `{shard}` and `{replica}` values come from server macros and identify each replica's path in Keeper. Some installations define default replicated-engine arguments, in which case `ENGINE = ReplicatedMergeTree` can be enough.
+
+In ClickHouse Cloud, replication and data distribution are managed for you. Create ordinary `MergeTree` tables instead of hand-writing replicated local tables and `Distributed` tables.
 
 Distributed design questions:
 
-- What is the sharding key?
-- Can common queries be answered shard-locally?
-- Are joins local or cross-shard?
-- Are inserts routed consistently?
-- How will replication lag, retries, and deduplication be handled?
+- What is the sharding key? Pick a key that spreads data evenly but keeps related rows together for common queries. `intHash64(user_id)` is often better than raw `user_id` because it avoids skew from patterned IDs.
+- Can common queries be answered shard-locally? Best case: filters include the sharding key or another condition that lets ClickHouse skip unused shards. Worst case: every query fans out to every shard and merges large intermediate results.
+- Are joins local or cross-shard? Local joins are simpler and faster when joined rows are co-located by the same sharding key. Cross-shard joins can be expensive because data may need to move or be duplicated.
+- Are inserts routed consistently? If inserting through a `Distributed` table, the sharding key decides the destination shard. If inserting directly into local tables, your ingestion layer must apply the same routing rule.
+- How will replication lag, retries, and deduplication be handled? Replication is asynchronous, retries can duplicate blocks unless deduplication settings and insert patterns are correct, and reads may see different replica states during lag.
+- Do you really need sharding? Many workloads are simpler on one large replicated shard. Add shards when one shard cannot handle the data volume, ingest rate, query concurrency, or retention target.
 
 For small to medium workloads, a single large node is often simpler and surprisingly capable.
 
